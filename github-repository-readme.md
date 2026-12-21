@@ -66,6 +66,8 @@ If you use these data or scripts, please cite the accompanying manuscript:
   note    = {Gauhati University, Guwahati, Assam, India}
 }
 ```
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25480358.svg)](https://doi.org/10.5281/zenodo.25480358)
+
 
 ## License & Contact
 
