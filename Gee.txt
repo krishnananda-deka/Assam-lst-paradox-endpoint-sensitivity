@@ -1,0 +1,313 @@
+// ==========================================
+// UNIT 1 (Fixed): Build Geometry from CSV & Check Buffers
+// ==========================================
+
+// 1. Convert empty table rows into proper Point geometries
+var towns = table.map(function(f) {
+  var lon = ee.Number(f.get('Longitude'));
+  var lat = ee.Number(f.get('Latitude'));
+  return ee.Feature(ee.Geometry.Point([lon, lat]), {
+    'Town': f.get('Town')
+  });
+});
+
+print('Total towns:', towns.size());
+print('First town sample:', towns.first());
+
+// 2. Create 2 km urban circle & 3-8 km rural ring
+var urbanBuffers = towns.map(function(f) {
+  return ee.Feature(f.geometry().buffer(2000), {
+    'Town': f.get('Town'),
+    'zone': 'urban'
+  });
+});
+
+var ruralRings = towns.map(function(f) {
+  var outer = f.geometry().buffer(8000);
+  var inner = f.geometry().buffer(3000);
+  return ee.Feature(outer.difference(inner), {
+    'Town': f.get('Town'),
+    'zone': 'rural'
+  });
+});
+
+// 3. Visualize on Map
+Map.centerObject(towns, 7);
+Map.addLayer(ruralRings, {color: '00AA00'}, 'Rural Ring (3-8 km)');
+Map.addLayer(urbanBuffers, {color: 'FF0000'}, 'Urban Circle (2 km)');
+Map.addLayer(towns, {color: '0000FF'}, 'Town Centers');
+// ==========================================
+// UNIT 2: Rural Ring Masking (ESA WorldCover v200)
+// ==========================================
+
+// 1. Load ESA WorldCover 10m (2021)
+var worldcover = ee.ImageCollection('ESA/WorldCover/v200').first().select('Map');
+
+// 2. Create static mask: 1 = Valid Rural (exclude Built-up=50 & Water=80)
+var ruralMask = worldcover.neq(50).and(worldcover.neq(80)).rename('rural_mask');
+
+// 3. Visualize masked rural rings (clip to ruralRings just for checking)
+var maskedRuralVis = ruralMask.selfMask().clip(ruralRings);
+
+Map.addLayer(maskedRuralVis, {palette: ['00FF00']}, 'Valid Rural Pixels (No Water/Built-up)', false);
+
+// 4. Quick Check: Har town ke rural ring mein kitne % valid rural pixels bache?
+var validPctCheck = ruralMask.reduceRegions({
+  collection: ruralRings,
+  reducer: ee.Reducer.mean(),
+  scale: 100 // 100m fast check ke liye; actual extraction 30m pe karenge
+});
+
+print('Rural Valid Pixel Fraction (sample 5 towns):', validPctCheck.limit(5));
+
+// Sabse kam valid rural % wala town check karo (river ke paas wale jaise Dibrugarh/Goalpara/Dhemaji)
+print('Lowest valid rural fraction:', validPctCheck.sort('mean').limit(5));
+// ==========================================================
+// UNIT 3: Scene-wise Landsat 8/9 LST, NDVI & Valid % Export
+// ==========================================================
+
+// 1. Date window (2014-2025, Pre-monsoon: 15 Mar - 15 Apr)
+var startYear = 2014;
+var endYear = 2025;
+
+// 2. QA_PIXEL Masking + LST (Celsius) + NDVI
+var prepLandsat = function(img) {
+  var qa = img.select('QA_PIXEL');
+  // Bits: 1 (Dilated Cloud), 2 (Cirrus), 3 (Cloud), 4 (Cloud Shadow)
+  var clearMask = qa.bitwiseAnd(1 << 1).eq(0)
+                    .and(qa.bitwiseAnd(1 << 2).eq(0))
+                    .and(qa.bitwiseAnd(1 << 3).eq(0))
+                    .and(qa.bitwiseAnd(1 << 4).eq(0));
+
+  // LST in Celsius
+  var lst = img.select('ST_B10')
+               .multiply(0.00341802)
+               .add(149.0)
+               .subtract(273.15)
+               .rename('LST')
+               .updateMask(clearMask);
+
+  // NDVI (Collection 2 optical scale factors)
+  var sr = img.select(['SR_B4', 'SR_B5']).multiply(0.0000275).add(-0.2);
+  var ndvi = sr.normalizedDifference(['SR_B5', 'SR_B4'])
+               .rename('NDVI')
+               .updateMask(clearMask);
+
+  // Clear pixel fraction (1 = clear, 0 = cloud/shadow)
+  var validFlag = clearMask.rename('valid_pct');
+
+  return img.addBands([lst, ndvi, validFlag], null, true)
+            .select(['LST', 'NDVI', 'valid_pct'])
+            .copyProperties(img, ['system:time_start', 'SPACECRAFT_ID']);
+};
+
+// 3. Load & Merge L8 + L9
+var roi = towns.geometry().bounds().buffer(10000);
+var l8 = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2').filterBounds(roi);
+var l9 = ee.ImageCollection('LANDSAT/LC09/C02/T1_L2').filterBounds(roi);
+
+var col = l8.merge(l9)
+            .filter(ee.Filter.calendarRange(startYear, endYear, 'year'))
+            .filter(ee.Filter.dayOfYear(74, 105)) // approx 15 Mar - 15 Apr
+            .map(prepLandsat);
+
+print('Total Landsat 8/9 scenes (2014-2025):', col.size());
+
+// 4. Scene-wise Extraction Function
+var extractScene = function(img) {
+  var date = ee.Date(img.get('system:time_start')).format('YYYY-MM-dd');
+  var sensor = img.get('SPACECRAFT_ID');
+
+  // Urban stats (no WorldCover mask)
+  var urbanStats = img.reduceRegions({
+    collection: urbanBuffers,
+    reducer: ee.Reducer.mean(),
+    scale: 30
+  }).map(function(f) {
+    return f.set({
+      'scene_date': date,
+      'sensor': sensor,
+      'zone': 'urban'
+    }).setGeometry(null);
+  });
+
+  // Rural stats (WorldCover static mask applied: no water/built-up)
+  var ruralImg = img.updateMask(ruralMask);
+  var ruralStats = ruralImg.reduceRegions({
+    collection: ruralRings,
+    reducer: ee.Reducer.mean(),
+    scale: 30
+  }).map(function(f) {
+    return f.set({
+      'scene_date': date,
+      'sensor': sensor,
+      'zone': 'rural'
+    }).setGeometry(null);
+  });
+
+  return urbanStats.merge(ruralStats);
+};
+
+// Flatten & drop rows where town wasn't inside scene footprint
+var results = col.map(extractScene).flatten()
+                 .filter(ee.Filter.notNull(['valid_pct']));
+
+// 5. Export CSV to Google Drive
+Export.table.toDrive({
+  collection: results,
+  description: 'Assam_21Towns_SceneWise_LST_2014_2025',
+  folder: 'GEE_Assam_SUHII',
+  fileFormat: 'CSV',
+  selectors: ['Town', 'zone', 'scene_date', 'sensor', 'LST', 'NDVI', 'valid_pct']
+});
+// ==========================================================
+// UNIT 4: Daily Meteorology Export (CHIRPS Rain + ERA5-Land)
+// Window: 1 Mar - 30 Apr (2014-2025)
+// ==========================================================
+
+var startYear = 2014;
+var endYear = 2025;
+
+// --- A. CHIRPS Daily Rainfall ---
+var chirps = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+               .filter(ee.Filter.calendarRange(startYear, endYear, 'year'))
+               .filter(ee.Filter.calendarRange(3, 4, 'month')) // March & April
+               .select('precipitation');
+
+var extractChirps = function(img) {
+  var date = ee.Date(img.get('system:time_start')).format('YYYY-MM-dd');
+  return img.reduceRegions({
+    collection: towns,
+    reducer: ee.Reducer.mean(),
+    scale: 5566 // CHIRPS native resolution (~0.05 deg)
+  }).map(function(f) {
+    return ee.Feature(null, {
+      'Town': f.get('Town'),
+      'date': date,
+      'rain_mm': f.get('mean')
+    });
+  });
+};
+
+var chirpsTable = chirps.map(extractChirps).flatten();
+
+Export.table.toDrive({
+  collection: chirpsTable,
+  description: 'Assam_21Towns_CHIRPS_Daily_MarApr_2014_2025',
+  folder: 'GEE_Assam_SUHII',
+  fileFormat: 'CSV',
+  selectors: ['Town', 'date', 'rain_mm']
+});
+
+// --- B. ERA5-Land Daily (Soil Moisture, 2m Air Temp, Skin Temp) ---
+var era5 = ee.ImageCollection('ECMWF/ERA5_LAND/DAILY_AGGR')
+             .filter(ee.Filter.calendarRange(startYear, endYear, 'year'))
+             .filter(ee.Filter.calendarRange(3, 4, 'month')) // March & April
+             .select([
+               'volumetric_soil_water_layer_1',
+               'temperature_2m',
+               'skin_temperature'
+             ]);
+
+var extractEra5 = function(img) {
+  var date = ee.Date(img.get('system:time_start')).format('YYYY-MM-dd');
+  return img.reduceRegions({
+    collection: towns,
+    reducer: ee.Reducer.mean(),
+    scale: 11132 // ERA5-Land native resolution (~0.1 deg)
+  }).map(function(f) {
+    var t2m = ee.Number(f.get('temperature_2m')).subtract(273.15);
+    var tskin = ee.Number(f.get('skin_temperature')).subtract(273.15);
+    return ee.Feature(null, {
+      'Town': f.get('Town'),
+      'date': date,
+      'soil_moisture_l1': f.get('volumetric_soil_water_layer_1'),
+      'air_temp_2m_C': t2m,
+      'skin_temp_C': tskin
+    });
+  });
+};
+
+var era5Table = era5.map(extractEra5).flatten();
+
+Export.table.toDrive({
+  collection: era5Table,
+  description: 'Assam_21Towns_ERA5_Daily_MarApr_2014_2025',
+  folder: 'GEE_Assam_SUHII',
+  fileFormat: 'CSV',
+  selectors: ['Town', 'date', 'soil_moisture_l1', 'air_temp_2m_C', 'skin_temp_C']
+});
+// =========================================================
+// EXPORT ZOOMED-IN 30m LST RASTERS FOR ALL 21 ASSAM TOWNS
+// Period: Pre-monsoon (15 Mar - 15 Apr), 2014-2025 Median
+// =========================================================
+
+var towns = [
+  {name: 'Mangaldai',       lat: 26.446052, lon: 92.028435},
+  {name: 'Tezpur',          lat: 26.653078, lon: 92.791264},
+  {name: 'Udalguri',        lat: 26.744885, lon: 92.096387},
+  {name: 'Barpeta',         lat: 26.330418, lon: 91.003285},
+  {name: 'Rangia',          lat: 26.446774, lon: 91.617441},
+  {name: 'Baihata_Chariali',lat: 26.345727, lon: 91.715240},
+  {name: 'Nalbari',         lat: 26.444616, lon: 91.440973},
+  {name: 'Jorhat',          lat: 26.750080, lon: 94.203510},
+  {name: 'North_Lakhimpur', lat: 27.235643, lon: 94.106668},
+  {name: 'Dhemaji',         lat: 27.472434, lon: 94.559623},
+  {name: 'Dibrugarh',       lat: 27.470935, lon: 94.912614},
+  {name: 'Tinsukia',        lat: 27.488432, lon: 95.354784},
+  {name: 'Sivsagar',        lat: 26.988934, lon: 94.639335},
+  {name: 'Goalpara',        lat: 26.163906, lon: 90.624613},
+  {name: 'Bongaigaon',      lat: 26.503112, lon: 90.551674},
+  {name: 'Silchar',         lat: 24.833307, lon: 92.778317},
+  {name: 'Tangla',          lat: 26.656998, lon: 91.912080},
+  {name: 'Kokrajhar',       lat: 26.402670, lon: 90.269482},
+  {name: 'Duliajan',        lat: 27.357204, lon: 95.322833},
+  {name: 'Doom_Dooma',      lat: 27.570173, lon: 95.555740},
+  {name: 'Digboi',          lat: 27.394679, lon: 95.629989}
+];
+
+// Cloud mask + LST scaling (Landsat 8 & 9 C2 L2)
+function maskAndScaleLST(img) {
+  var qa = img.select('QA_PIXEL');
+  var mask = qa.bitwiseAnd(1 << 1).eq(0)   // Dilated Cloud
+    .and(qa.bitwiseAnd(1 << 2).eq(0))      // Cirrus
+    .and(qa.bitwiseAnd(1 << 3).eq(0))      // Cloud
+    .and(qa.bitwiseAnd(1 << 4).eq(0));     // Cloud Shadow
+  var lst = img.select('ST_B10')
+    .multiply(0.00341802)
+    .add(149.0)
+    .subtract(273.15)
+    .rename('LST');
+  return lst.updateMask(mask);
+}
+
+var l8 = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2');
+var l9 = ee.ImageCollection('LANDSAT/LC09/C02/T1_L2');
+
+var col = l8.merge(l9)
+  .filterDate('2014-01-01', '2025-12-31')
+  .filter(ee.Filter.calendarRange(3, 4, 'month')) // Mar-Apr filter
+  .filter(ee.Filter.dayOfYear(74, 105))           // ~15 Mar - 15 Apr
+  .map(maskAndScaleLST);
+
+var lstMedian = col.median();
+
+// Export each town as a 30m GeoTIFF (8.5 km radius box so 8 km ring fits inside)
+towns.forEach(function(t) {
+  var pt = ee.Geometry.Point([t.lon, t.lat]);
+  var region = pt.buffer(8500).bounds();
+
+  Export.image.toDrive({
+    image: lstMedian.clip(region),
+    description: 'LST_' + t.name,
+    folder: 'Assam_21Towns_Rasters',
+    fileNamePrefix: 'LST_' + t.name,
+    region: region,
+    scale: 30,
+    crs: 'EPSG:4326',
+    maxPixels: 1e9
+  });
+});
+
+print('Total export tasks queued: ' + towns.length);
+ 
